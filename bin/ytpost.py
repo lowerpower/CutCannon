@@ -134,11 +134,13 @@ def hold_lock(path, what):
         print(f"waiting for another ytpost upload of {what} to finish...", flush=True)
         fcntl.flock(fh, fcntl.LOCK_EX)
     LOCKS.append(fh)
+    return fh
 
 
-def release_locks():
-    while LOCKS:
-        LOCKS.pop().close()
+def release_lock(fh):
+    if fh in LOCKS:
+        LOCKS.remove(fh)
+        fh.close()
 
 
 def yes_no(v, what):
@@ -511,7 +513,7 @@ def cmd_post(a):
         # Held until the process exits: the duplicate check, the slot choice and the records below
         # can't interleave with another upload of this video or to this channel.
         hold_lock(mp4.with_name(f".{mp4.stem}_youtube.lock"), mp4.name)
-        hold_lock(CONF / f"{a.channel}.lock", f"channel '{a.channel}'")
+        chan_lock = hold_lock(CONF / f"{a.channel}.lock", f"channel '{a.channel}'")
     record_f = mp4.with_name(f"{mp4.stem}_youtube.json")
     if record_f.exists() and not a.force:
         die(f"{mp4.name} was already uploaded as {json.loads(record_f.read_text())['url']} "
@@ -596,9 +598,9 @@ def cmd_post(a):
                               "resourceId": {"kind": "youtube#video", "videoId": vid}}}).execute()) else None
     record_f.write_text(json.dumps(rec, indent=2) + "\n")
     if thumb:
-        # The upload is recorded, so another run can no longer pick this file or this slot: let it go
-        # ahead while this one waits for YouTube's processing.
-        release_locks()
+        # The upload and its slot are recorded, so other uploads to the channel can go ahead while this
+        # one waits for YouTube's processing. The video's own lock stays held until its record is final.
+        release_lock(chan_lock)
         rec["thumbnail"] = set_thumbnail(yt, vid, thumb, a.channel)
         rec["thumbnail_file"] = str(thumb)
         record_f.write_text(json.dumps(rec, indent=2) + "\n")
@@ -682,7 +684,10 @@ def cmd_thumb(a):
         die(f"{thumb} not found")
     target, record_f = Path(a.video).expanduser(), None
     if target.exists():
-        record_f = target.resolve().with_name(f"{target.stem}_youtube.json")
+        target = target.resolve()
+        # the same lock post holds, so this can't interleave with an upload of the file and its record
+        hold_lock(target.with_name(f".{target.stem}_youtube.lock"), target.name)
+        record_f = target.with_name(f"{target.stem}_youtube.json")
         if not record_f.exists():
             die(f"{target.name} has no {record_f.name}: it wasn't uploaded with ytpost (give the video id)")
         vid = json.loads(record_f.read_text())["video_id"]
