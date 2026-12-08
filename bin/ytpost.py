@@ -10,6 +10,9 @@ YouTube Studio before it goes public.
   ytpost.py post <channel> <project> <short_id> [opts] newest render of a cutcannon short + its post kit
   ytpost.py post <channel> --video FILE [--meta FILE]  any video; meta defaults to <video>_post.json
   ytpost.py queue <channel> [--offline]                recent and scheduled uploads, with live status
+  ytpost.py thumb <channel> <video> FILE               set or replace an uploaded video's thumbnail
+                                                       (<video>: a file ytpost uploaded, or a video id)
+  ytpost.py playlists <channel>                        the channel's playlists and their ids (for --playlist)
   ytpost.py set <channel> [key=value ...]              show or change the channel's settings, e.g.
                                                        slots=10:00,18:00  category_id=28  made_for_kids=no
 
@@ -24,7 +27,11 @@ post options:
   --made-for-kids yes|no   YouTube's audience designation for this upload (else the meta file's
                            youtube.made_for_kids, else the channel's made_for_kids setting)
   --category N             YouTube category id (default from settings; 10 is Music)
-  --thumbnail FILE         custom thumbnail (long-form videos; Shorts don't take one)
+  --thumbnail FILE         custom thumbnail, JPEG or PNG (default: <video>_cover.jpg next to the video,
+                           which postkit writes). It's set once YouTube has processed the video,
+                           because a Short can ignore a thumbnail set earlier. Custom thumbnails need
+                           a verified channel.
+  --no-thumbnail           don't set one, even if <video>_cover.jpg is there
   --no-captions            don't upload the .srt next to the video as a caption track
   --dry-run                show what would be uploaded; no sign-in needed, nothing is sent
   --force                  upload again even though this file was already uploaded
@@ -95,6 +102,7 @@ SETTABLE = {
 }
 RETRY_STATUS = (500, 502, 503, 504)
 REVIEW_MINUTES = 15   # an upload must finish at least this long before its publish time
+THUMB_WAIT_MINUTES = 15  # how long to wait for YouTube's processing before setting the thumbnail
 MIN_LEAD_MINUTES = 30  # the soonest publish time accepted: time to upload, plus the review window
 
 os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
@@ -126,6 +134,13 @@ def hold_lock(path, what):
         print(f"waiting for another ytpost upload of {what} to finish...", flush=True)
         fcntl.flock(fh, fcntl.LOCK_EX)
     LOCKS.append(fh)
+    return fh
+
+
+def release_lock(fh):
+    if fh in LOCKS:
+        LOCKS.remove(fh)
+        fh.close()
 
 
 def yes_no(v, what):
@@ -436,6 +451,38 @@ def extra(label, fn):
         return False
 
 
+def wait_processed(yt, vid, minutes):
+    """The video's uploadStatus, polled while YouTube is still processing it, for at most `minutes`."""
+    from googleapiclient.errors import HttpError
+    end, said = time.time() + 60 * minutes, False
+    while True:
+        try:
+            items = yt.videos().list(part="status", id=vid).execute().get("items", [])
+        except HttpError as e:
+            return f"unknown ({api_error(e)})"
+        st = items[0]["status"].get("uploadStatus") if items else "deleted"
+        if st != "uploaded" or time.time() >= end:
+            return st
+        if not said:
+            print(f"thumbnail: waiting for YouTube to finish processing (up to {minutes} min)...", flush=True)
+            said = True
+        time.sleep(15)
+
+
+def set_thumbnail(yt, vid, thumb, channel):
+    """Set the thumbnail once YouTube has processed the video (a Short can drop one set before
+    that). True if it was set."""
+    from googleapiclient.http import MediaFileUpload
+    st = wait_processed(yt, vid, THUMB_WAIT_MINUTES)
+    if st != "processed":
+        print(f"thumbnail: not set, the video is {st}. Later: ytpost.py thumb {channel} {vid} {thumb}")
+        return False
+    ok = extra("thumbnail", lambda: yt.thumbnails().set(videoId=vid, media_body=MediaFileUpload(str(thumb))).execute())
+    if not ok:
+        print("  (custom thumbnails need a verified channel: youtube.com/verify)")
+    return ok
+
+
 def cmd_post(a):
     s = settings(a.channel)
     if a.video:
@@ -466,7 +513,7 @@ def cmd_post(a):
         # Held until the process exits: the duplicate check, the slot choice and the records below
         # can't interleave with another upload of this video or to this channel.
         hold_lock(mp4.with_name(f".{mp4.stem}_youtube.lock"), mp4.name)
-        hold_lock(CONF / f"{a.channel}.lock", f"channel '{a.channel}'")
+        chan_lock = hold_lock(CONF / f"{a.channel}.lock", f"channel '{a.channel}'")
     record_f = mp4.with_name(f"{mp4.stem}_youtube.json")
     if record_f.exists() and not a.force:
         die(f"{mp4.name} was already uploaded as {json.loads(record_f.read_text())['url']} "
@@ -476,9 +523,13 @@ def cmd_post(a):
     when = parse_at(a.at, s) if a.at else next_slot(s, a.channel, parse_slots(a.slots) if a.slots else None)
     srt = mp4.with_suffix(".srt")
     srt = srt if srt.exists() and not a.no_captions else None
-    thumb = Path(a.thumbnail).expanduser() if a.thumbnail else None
-    if thumb and not thumb.exists():
+    if a.thumbnail and a.no_thumbnail:
+        die("give --thumbnail FILE or --no-thumbnail, not both")
+    thumb = Path(a.thumbnail).expanduser() if a.thumbnail else mp4.with_name(f"{mp4.stem}_cover.jpg")
+    if a.thumbnail and not thumb.exists():
         die(f"{thumb} not found")
+    if a.no_thumbnail or not thumb.exists():
+        thumb = None
     playlist = a.playlist or s.get("playlist_id")
     category = str(a.category or s["category_id"])
     manage = s.get("scope", "full") == "full"
@@ -545,10 +596,14 @@ def cmd_post(a):
             part="snippet",
             body={"snippet": {"playlistId": playlist,
                               "resourceId": {"kind": "youtube#video", "videoId": vid}}}).execute()) else None
-    if thumb:
-        rec["thumbnail"] = extra("thumbnail", lambda: yt.thumbnails().set(
-            videoId=vid, media_body=MediaFileUpload(str(thumb))).execute())
     record_f.write_text(json.dumps(rec, indent=2) + "\n")
+    if thumb:
+        # The upload and its slot are recorded, so other uploads to the channel can go ahead while this
+        # one waits for YouTube's processing. The video's own lock stays held until its record is final.
+        release_lock(chan_lock)
+        rec["thumbnail"] = set_thumbnail(yt, vid, thumb, a.channel)
+        rec["thumbnail_file"] = str(thumb)
+        record_f.write_text(json.dumps(rec, indent=2) + "\n")
 
 
 # --- Settings and queue ---------------------------------------------------------------------
@@ -623,6 +678,54 @@ def cmd_queue(a):
         print(f"{from_utc_iso(e['publish_at'], tz):%a %m-%d %H:%M}  {state:<9}  {e['url']}  {e['title'][:60]}")
 
 
+def cmd_thumb(a):
+    thumb = Path(a.file).expanduser()
+    if not thumb.exists():
+        die(f"{thumb} not found")
+    target, record_f = Path(a.video).expanduser(), None
+    if target.exists():
+        target = target.resolve()
+        # the same lock post holds, so this can't interleave with an upload of the file and its record
+        hold_lock(target.with_name(f".{target.stem}_youtube.lock"), target.name)
+        record_f = target.with_name(f"{target.stem}_youtube.json")
+        if not record_f.exists():
+            die(f"{target.name} has no {record_f.name}: it wasn't uploaded with ytpost (give the video id)")
+        vid = json.loads(record_f.read_text())["video_id"]
+    elif re.fullmatch(r"[A-Za-z0-9_-]{11}", a.video):
+        vid = a.video
+    else:
+        die(f"{a.video}: no such file, and not a YouTube video id")
+    s = settings(a.channel)
+    yt = youtube(a.channel)[0]
+    items = yt.videos().list(part="snippet", id=vid).execute().get("items", [])
+    if not items:
+        die(f"video {vid} not found, or not visible to the '{a.channel}' sign-in")
+    if s.get("channel_id") and items[0]["snippet"]["channelId"] != s["channel_id"]:
+        die(f"video {vid} isn't on '{a.channel}'")
+    print(f"video:       https://youtu.be/{vid}  {items[0]['snippet']['title'][:70]}")
+    ok = set_thumbnail(yt, vid, thumb, a.channel)
+    if record_f and ok:
+        rec = json.loads(record_f.read_text())
+        rec.update(thumbnail=True, thumbnail_file=str(thumb.resolve()))
+        record_f.write_text(json.dumps(rec, indent=2) + "\n")
+    if not ok:
+        sys.exit(1)
+
+
+def cmd_playlists(a):
+    yt = youtube(a.channel)[0]
+    req, n = yt.playlists().list(part="snippet,contentDetails,status", mine=True, maxResults=50), 0
+    while req is not None:
+        resp = req.execute()
+        for p in resp.get("items", []):
+            n += 1
+            print(f"{p['id']:<36} {p['status']['privacyStatus']:<8} {p['contentDetails']['itemCount']:>4} videos  "
+                  f"{p['snippet']['title']}")
+        req = yt.playlists().list_next(req, resp)
+    if not n:
+        print("no playlists")
+
+
 def main():
     ap = argparse.ArgumentParser(prog="ytpost.py", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -647,6 +750,7 @@ def main():
     p.add_argument("--made-for-kids", choices=["yes", "no"])
     p.add_argument("--category")
     p.add_argument("--thumbnail")
+    p.add_argument("--no-thumbnail", action="store_true")
     p.add_argument("--no-captions", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--force", action="store_true")
@@ -656,12 +760,19 @@ def main():
     p = sub.add_parser("set")
     p.add_argument("channel")
     p.add_argument("pairs", nargs="*", metavar="key=value")
+    p = sub.add_parser("thumb")
+    p.add_argument("channel")
+    p.add_argument("video")
+    p.add_argument("file")
+    p = sub.add_parser("playlists")
+    p.add_argument("channel")
     if len(sys.argv) == 1:
         sys.exit(__doc__)
     a = ap.parse_args()
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,40}", a.channel):
         die("channel names are lowercase letters, digits, - and _ (e.g. mychannel)")
-    {"auth": cmd_auth, "post": cmd_post, "queue": cmd_queue, "set": cmd_set}[a.cmd](a)
+    {"auth": cmd_auth, "post": cmd_post, "queue": cmd_queue, "set": cmd_set, "thumb": cmd_thumb,
+     "playlists": cmd_playlists}[a.cmd](a)
 
 
 if __name__ == "__main__":

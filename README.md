@@ -344,13 +344,18 @@ track come from the post kit. A project with no full episode to link needs `"cre
 `[EPISODE LINK]` placeholder. Nothing is uploaded unless you run it, or ask Claude to schedule a
 specific short and say yes to its dry run.
 
-**One-time setup** (about 5 minutes, in the Google Cloud console, as the account that owns the channel):
+**One-time setup** (about 5 minutes, in the Google Cloud console). Any of your Google accounts can hold
+the project: what matters is which account you sign in with at step 4.
 
 1. Create a project and enable **YouTube Data API v3**.
-2. **Google Auth Platform → Get started**: any app name. Audience **External** for a channel on a
-   personal Google account (**Internal** if it's on a Workspace account in the same organization as the
-   project). For External, then click **Audience → Publish app**: an app left in *Testing* has its
-   sign-in expire after 7 days, and scheduled uploads stop working.
+2. **Google Auth Platform → Get started**: any app name. Audience **External**. (**Internal** only works
+   for a channel that belongs directly to a Workspace account in the same organization as the project;
+   a channel on a Brand Account is refused with `Error 403: org_internal`, even when a Workspace
+   account manages it.) Then click **Audience → Publish app**, so the sign-in doesn't expire.
+   - If **Publish app** is greyed out ("complete your configuration on the Branding page"), Google
+     wants a homepage, privacy policy link and authorized domain first. You can stay in *Testing*
+     instead: add your Google account under **Audience → Test users**. The sign-in then expires after
+     7 days, so run `auth` again each week before you upload; videos already scheduled still publish.
 3. **Clients → Create client → Desktop app**, and download its JSON.
 4. Sign in, once per channel (`mychannel` is just your name for the channel):
 
@@ -401,6 +406,8 @@ python bin/ytpost.py post mychannel podcast-ep12 s3                  # next free
 python bin/ytpost.py post mychannel podcast-ep12 s3 --at "2026-12-01 18:30"
 python bin/ytpost.py post mychannel --video ~/videos/talk.mp4 --meta ~/videos/talk_post.json   # any video
 python bin/ytpost.py queue mychannel                                 # scheduled and recent uploads
+python bin/ytpost.py playlists mychannel                             # playlist ids, for --playlist
+python bin/ytpost.py thumb mychannel projects/podcast-ep12/renders/s3_v002.mp4 new_cover.jpg   # replace a thumbnail
 python bin/ytpost.py set mychannel made_for_kids=no                  # once per channel: your audience designation
 python bin/ytpost.py set mychannel slots=10:00,18:00 category_id=28  # change the channel's defaults
 ```
@@ -416,8 +423,11 @@ python bin/ytpost.py set mychannel slots=10:00,18:00 category_id=28  # change th
 | `caption_language` | `en` | language of the `.srt` caption track |
 
 Other `post` options: `--synthetic` sets YouTube's disclosure for realistic AI-generated or altered
-content; `--thumbnail FILE` sets a custom thumbnail (long-form videos; Shorts don't take one);
-`--no-captions` skips the `.srt`; `--made-for-kids yes|no` sets the audience for one upload. The dry
+content; the thumbnail is the post kit's `<tag>_cover.jpg` (the hook card) when there is one, or
+`--thumbnail FILE`, or none with `--no-thumbnail`. Shorts take custom thumbnails too, but only on a
+verified channel (youtube.com/verify), and a Short can drop a thumbnail set before YouTube has
+processed it, so `ytpost` waits for processing first (up to 15 minutes; if it takes longer, it prints
+the `thumb` command to run later). `--no-captions` skips the `.srt`; `--made-for-kids yes|no` sets the audience for one upload. The dry
 run shows the audience and where it came from. Each upload writes `<tag>_youtube.json` next to the
 video, which stops the same file going up twice (`--force` overrides), and runs hold a lock on the
 video and on the channel, so two at once can't upload the same file or take the same slot. A
@@ -429,8 +439,8 @@ can still finish at least 15 minutes ahead of it; if not, it stops, nothing is c
 and you run it again with a later time.
 
 **Limits.** By default the API allows 100 uploads a day per Google Cloud project, plus 10,000 units a
-day for everything else; a caption track costs 400 units and a playlist add 50, so roughly 20 fully
-dressed uploads a day. The quota resets at midnight Pacific.
+day for everything else; a caption track costs 400 units, a playlist add 50 and a thumbnail 50, so
+roughly 20 fully dressed uploads a day. The quota resets at midnight Pacific.
 
 ## Known limitations
 
