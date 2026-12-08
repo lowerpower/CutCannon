@@ -196,7 +196,11 @@ renders/). Renders stay in the project folder; never copy them elsewhere unless 
    - The made-for-kids designation is the channel owner's to declare. If the dry run says the audience
      is NOT SET, ask the user, then `ytpost.py set <channel> made_for_kids=no|yes`; never pick it yourself.
    - `ytpost.py queue <channel>` lists scheduled and recent uploads; `ytpost.py set <channel> [key=value]`
-     shows or changes the daily slots, category and playlist.
+     shows or changes the daily slots, category and playlist; `ytpost.py playlists <channel>` lists
+     the playlist ids to use with `--playlist`.
+   - The thumbnail is the short's `<tag>_cover.jpg` (the hook card), set once YouTube has processed the
+     video; check the cover looks right before uploading. To change it later, with the user's yes:
+     `ytpost.py thumb <channel> <video file or id> FILE`. Custom thumbnails need a verified channel.
    - Never pass `--force` (a second upload of the same file) unless the user asks for a duplicate.
    - The Google sign-in is the user's: when a command says the channel isn't signed in, or its sign-in
      stopped working, run `ytpost.py auth <channel>`, give them the link, and finish with
